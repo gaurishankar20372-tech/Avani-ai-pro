@@ -60,13 +60,18 @@ jobs:
         run: |
           MANIFEST_FILE="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST_FILE" ]; then
-            # Ensure microphone and audio permissions are declared
+            # Ensure internet, microphone, camera, and audio permissions are declared
+            if ! grep -q "android.permission.INTERNET" "$MANIFEST_FILE"; then
+              sed -i '/<manifest/a \    <uses-permission android:name="android.permission.INTERNET" />' "$MANIFEST_FILE"
+            fi
             if ! grep -q "android.permission.RECORD_AUDIO" "$MANIFEST_FILE"; then
-              sed -i '/<manifest/a \    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />' "$MANIFEST_FILE"
+              sed -i '/<manifest/a \    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.CAMERA" />' "$MANIFEST_FILE"
             fi
 
             # Enable cleartext traffic if needed for remote bridges
-            sed -i 's/<application /<application android:usesCleartextTraffic="true" /' "$MANIFEST_FILE"
+            if ! grep -q "android:usesCleartextTraffic" "$MANIFEST_FILE"; then
+              sed -i 's/<application /<application android:usesCleartextTraffic="true" /' "$MANIFEST_FILE"
+            fi
           fi
 
           echo "android.useAndroidX=true" >> android/gradle.properties

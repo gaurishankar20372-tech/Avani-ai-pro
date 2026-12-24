@@ -244,15 +244,77 @@ async function startServer() {
       return [{ role: "user", parts: updatedParts }];
     };
 
-    // Model fallback chain: prioritize active general text models first
+    // Helper to inline systemInstruction into user contents when a model rejects developer/system instructions
+    const inlineSystemInstruction = (rawContents: any, sysText?: string): any => {
+      if (!sysText) return rawContents;
+      const prefix = `[System Instructions]\n${sysText}\n[End System Instructions]\n\n`;
+      const list = Array.isArray(rawContents) ? rawContents : [{ role: "user", parts: [{ text: String(rawContents || "") }] }];
+      if (list.length === 0) return [{ role: "user", parts: [{ text: prefix }] }];
+      const first = list[0];
+      const firstParts = Array.isArray(first.parts) ? [...first.parts] : [{ text: "" }];
+      const textIdx = firstParts.findIndex((p: any) => typeof p?.text === "string");
+      if (textIdx >= 0) {
+        firstParts[textIdx] = { ...firstParts[textIdx], text: prefix + firstParts[textIdx].text };
+      } else {
+        firstParts.unshift({ text: prefix });
+      }
+      return [{ ...first, parts: firstParts }, ...list.slice(1)];
+    };
+
+    // Helper to execute generateContent with graceful handling for single-turn-only and no-developer-instruction models
+    const runModelCall = async (modelName: string, useTools: boolean) => {
+      const baseConfig = {
+        ...params.config,
+        tools: useTools ? params.config?.tools : undefined
+      };
+      try {
+        return await ai.models.generateContent({
+          ...params,
+          model: modelName,
+          contents: params.contents,
+          config: baseConfig
+        });
+      } catch (innerErr: any) {
+        const innerStr = (innerErr?.message || "") + " " + String(innerErr) + " " + JSON.stringify(innerErr || {});
+        const noDevInstruction =
+          innerStr.includes("Developer instruction is not enabled") ||
+          innerStr.includes("system instruction is not enabled") ||
+          innerStr.includes("System instruction is not supported");
+        const singleTurnOnly = innerStr.includes("Multiturn chat is not enabled");
+
+        if (noDevInstruction || singleTurnOnly) {
+          console.log(`[Gemini] Retrying ${modelName} with adapted contents (noDevInstruction=${noDevInstruction}, singleTurnOnly=${singleTurnOnly})`);
+          let adaptedContents = params.contents;
+          if (singleTurnOnly) {
+            adaptedContents = toSingleTurnContents(adaptedContents);
+          }
+          const adaptedConfig: any = { ...baseConfig };
+          if (noDevInstruction && adaptedConfig.systemInstruction) {
+            const sysText = typeof adaptedConfig.systemInstruction === "string"
+              ? adaptedConfig.systemInstruction
+              : JSON.stringify(adaptedConfig.systemInstruction);
+            adaptedContents = inlineSystemInstruction(adaptedContents, sysText);
+            delete adaptedConfig.systemInstruction;
+          }
+          return await ai.models.generateContent({
+            ...params,
+            model: modelName,
+            contents: adaptedContents,
+            config: adaptedConfig
+          });
+        }
+        throw innerErr;
+      }
+    };
+
+    // Model fallback chain: only general text-chat models (exclude audio-only transcription models like gemini-3.5-transcribe)
     const requestedModel = params.model || "gemini-3.1-flash-lite";
     const allCandidates = [
       requestedModel,
       "gemini-3.1-flash-lite",
       "gemini-3.8-flash",
-      "gemini-flash-latest",
-      "gemini-3.5-transcribe"
-    ].filter((m, i, arr) => arr.indexOf(m) === i); // unique models
+      "gemini-flash-latest"
+    ].filter((m, i, arr) => arr.indexOf(m) === i && m !== "gemini-3.5-transcribe");
 
     const now = Date.now();
     // Prioritize models that are not currently cooling down from a 503/high-demand or 429 error
@@ -264,20 +326,11 @@ async function startServer() {
     // 1. First pass: Attempt with tools (e.g., Google Search grounding) across candidate models so real-time live info is prioritized
     for (let i = 0; i < candidateQueue.length; i++) {
       const currentModel = candidateQueue[i];
-      const isSingleTurnOnlyModel = currentModel === "gemini-3.5-transcribe";
-      const useToolsOnModel = Boolean(params.config?.tools) && !isSingleTurnOnlyModel;
-      const modelContents = isSingleTurnOnlyModel ? toSingleTurnContents(params.contents) : params.contents;
+      const useToolsOnModel = Boolean(params.config?.tools);
 
       try {
         console.log(`[Gemini] Trying model ${currentModel} (candidate ${i + 1}/${candidateQueue.length}) with tools:`, useToolsOnModel);
-        const response = await ai.models.generateContent({
-          ...params,
-          model: currentModel,
-          contents: modelContents,
-          config: useToolsOnModel
-            ? params.config
-            : { ...params.config, tools: undefined }
-        });
+        const response = await runModelCall(currentModel, useToolsOnModel);
         console.log(`[Gemini] Model ${currentModel} succeeded!`);
         if (modelCooldowns.has(currentModel)) {
           modelCooldowns.delete(currentModel);
@@ -287,24 +340,7 @@ async function startServer() {
         lastError = err;
         const errStr = (err?.message || "") + " " + String(err) + " " + JSON.stringify(err || {});
 
-        // If any model returns "Multiturn chat is not enabled", immediately retry that model with single-turn flattened contents
-        if (errStr.includes("Multiturn chat is not enabled")) {
-          try {
-            const singleTurnResp = await ai.models.generateContent({
-              ...params,
-              model: currentModel,
-              contents: toSingleTurnContents(params.contents),
-              config: useToolsOnModel
-                ? params.config
-                : { ...params.config, tools: undefined }
-            });
-            return singleTurnResp;
-          } catch (singleErr: any) {
-            lastError = singleErr;
-          }
-        }
-
-        console.log(`[Gemini] Failover from ${currentModel} to next candidate...`);
+        console.log(`[Gemini] Failover from ${currentModel} to next candidate... (${err?.message || err})`);
         const isHighDemandOrUnavailable =
           errStr.includes("503") ||
           errStr.includes("UNAVAILABLE") ||
@@ -333,19 +369,9 @@ async function startServer() {
     if (params.config?.tools && params.config.tools.length > 0) {
       for (let i = 0; i < candidateQueue.length; i++) {
         const currentModel = candidateQueue[i];
-        const isSingleTurnOnlyModel = currentModel === "gemini-3.5-transcribe";
-        const modelContents = isSingleTurnOnlyModel ? toSingleTurnContents(params.contents) : params.contents;
         try {
           console.log(`[Gemini] Retrying ${currentModel} without tools...`);
-          const noToolResponse = await ai.models.generateContent({
-            ...params,
-            model: currentModel,
-            contents: modelContents,
-            config: {
-              ...params.config,
-              tools: undefined
-            }
-          });
+          const noToolResponse = await runModelCall(currentModel, false);
           console.log(`[Gemini] Model ${currentModel} succeeded without tools!`);
           return noToolResponse;
         } catch (noToolErr: any) {
@@ -1018,6 +1044,9 @@ ${initialMemories.length > 0 ? `\nYour current permanent memories of this user:\
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
+    app.all('/api/*', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found' });
+    });
     app.get('*', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });

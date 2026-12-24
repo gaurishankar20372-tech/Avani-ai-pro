@@ -601,26 +601,37 @@ export default function App() {
               if (base64Audio) {
                 try {
                   const base = getBackendUrl();
-                  const url = base ? `${base}/api/transcribe` : "/api/transcribe";
-                  let res: Response;
-                  try {
-                    res = await fetch(url, {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ audioData: base64Audio, mimeType: recorder.mimeType || "audio/webm" })
-                    });
-                  } catch (fetchErr) {
-                    if (base) {
-                      res = await fetch("/api/transcribe", {
+                  const isMobileOrStatic = isStaticOrMobileHost();
+                  const transcribeEndpoints: string[] = [];
+                  if (isMobileOrStatic) {
+                    if (base) transcribeEndpoints.push(`${base}/api/transcribe`);
+                  } else {
+                    transcribeEndpoints.push("/api/transcribe");
+                    if (base && !base.includes(window.location.host)) {
+                      transcribeEndpoints.push(`${base}/api/transcribe`);
+                    }
+                  }
+                  let res: Response | null = null;
+                  let lastFetchErr: any = null;
+                  for (const endpoint of transcribeEndpoints) {
+                    try {
+                      const attempt = await fetch(endpoint, {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ audioData: base64Audio, mimeType: recorder.mimeType || "audio/webm" })
                       });
-                    } else {
-                      throw fetchErr;
+                      const contentType = attempt.headers.get("content-type") || "";
+                      if (attempt.ok && contentType.includes("application/json")) {
+                        res = attempt;
+                        break;
+                      }
+                      res = attempt;
+                    } catch (fetchErr) {
+                      lastFetchErr = fetchErr;
                     }
                   }
-                  if (res.ok) {
+                  if (!res) throw lastFetchErr || new Error("No transcription endpoint available");
+                  if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
                     const data = await res.json();
                     if (data.success && data.text && data.text.trim()) {
                       setChatInput(data.text.trim());
@@ -780,6 +791,24 @@ export default function App() {
   const getBackendUrl = (): string => {
     if (backendUrl) return backendUrl.trim().replace(/\/$/, "");
     return DEFAULT_BACKEND;
+  };
+
+  const isStaticOrMobileHost = (): boolean => {
+    if (typeof window === "undefined") return false;
+    const cap = (window as any).Capacitor;
+    const isNativeCapacitor = Boolean(cap && typeof cap.isNativePlatform === "function" && cap.isNativePlatform());
+    const host = window.location.hostname || "";
+    const proto = window.location.protocol || "";
+    return (
+      isNativeCapacitor ||
+      host.endsWith("github.io") ||
+      host.endsWith("vercel.app") ||
+      host.endsWith("netlify.app") ||
+      proto === "file:" ||
+      proto === "capacitor:" ||
+      proto === "ionic:" ||
+      (host === "localhost" && !window.location.port)
+    );
   };
 
   const [notification, setNotification] = useState<{ message: string; url?: string } | null>(null);
@@ -1059,12 +1088,7 @@ export default function App() {
 
       const candidates: string[] = [];
       const hasCustomSaved = localStorage.getItem("backend_url") && localStorage.getItem("backend_url") !== DEFAULT_BACKEND;
-      const isStaticOrMobile = 
-        window.location.hostname.endsWith("github.io") || 
-        window.location.hostname.endsWith("vercel.app") || 
-        window.location.protocol === "file:" || 
-        window.location.protocol === "capacitor:" ||
-        (window.location.hostname === "localhost" && !window.location.port);
+      const isStaticOrMobile = isStaticOrMobileHost();
 
       if (hasCustomSaved && remoteWsUrl) {
         candidates.push(remoteWsUrl);
@@ -1560,41 +1584,65 @@ export default function App() {
         deepAnswers: deepAnswers
       };
 
-      let response: Response;
-      try {
-        // 1. Try local same-origin /api/chat first (instantaneous, grounded with Gemini 3.8 Flash)
-        response = await fetch("/api/chat", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify(requestPayload)
-        });
-        if (!response.ok && base && !base.includes(window.location.host)) {
-          // If local responded with an error, fall back to remote bridge
-          response = await fetch(`${base}/api/chat`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(requestPayload)
-          });
+      const isStaticOrMobile = isStaticOrMobileHost();
+      const hasCustomSaved = Boolean(
+        localStorage.getItem("backend_url") && localStorage.getItem("backend_url") !== DEFAULT_BACKEND
+      );
+
+      // Build ordered chat endpoints:
+      // - In Capacitor APK / Vercel / GitHub Pages (no local /api backend), ALWAYS call remote backend first
+      //   because local asset servers return index.html (HTTP 200) for /api/chat!
+      // - In fullstack web environments (AI Studio Cloud Run / Render / localhost:port), try local first.
+      const chatEndpoints: string[] = [];
+      if ((isStaticOrMobile || hasCustomSaved) && base) {
+        chatEndpoints.push(`${base}/api/chat`);
+        if (!isStaticOrMobile) {
+          chatEndpoints.push("/api/chat");
         }
-      } catch (localErr) {
+      } else {
+        chatEndpoints.push("/api/chat");
         if (base && !base.includes(window.location.host)) {
-          console.warn("Local fetch failed, falling back to remote bridge:", localErr);
-          response = await fetch(`${base}/api/chat`, {
+          chatEndpoints.push(`${base}/api/chat`);
+        }
+      }
+
+      // Wake up sleeping Render backend proactively on APK/mobile
+      if (isStaticOrMobile && base && base.includes("onrender.com")) {
+        fetch(`${base}/api/ping`).catch(() => {});
+      }
+
+      let response: Response | null = null;
+      let lastError: any = null;
+      for (const endpoint of chatEndpoints) {
+        try {
+          const attempt = await fetch(endpoint, {
             method: "POST",
             headers: {
               "Content-Type": "application/json"
             },
             body: JSON.stringify(requestPayload)
           });
-        } else {
-          throw localErr;
+          const contentType = attempt.headers.get("content-type") || "";
+          // Reject SPA fallback HTML responses (HTTP 200 text/html)
+          if (attempt.ok && contentType.includes("application/json")) {
+            response = attempt;
+            break;
+          }
+          if (!contentType.includes("application/json")) {
+            lastError = new Error(`Non-JSON response from ${endpoint}`);
+            continue;
+          }
+          const errBody = await attempt.json().catch(() => null);
+          lastError = new Error(errBody?.error || `HTTP ${attempt.status} from ${endpoint}`);
+          response = attempt;
+        } catch (fetchErr) {
+          console.warn(`[Avani Chat] Request failed for ${endpoint}:`, fetchErr);
+          lastError = fetchErr;
         }
       }
 
-      if (!response.ok) {
-        throw new Error("Failed to get chat response");
+      if (!response || !response.ok) {
+        throw lastError || new Error("Failed to get chat response");
       }
 
       const data = await response.json();
@@ -2243,7 +2291,7 @@ export default function App() {
           <div className="w-full h-full flex flex-col bg-[#17181c] overflow-hidden">
             
             {/* Top Navigation Bar (ChatGPT style) */}
-            <div className="w-full flex items-center justify-between px-3 md:px-5 py-3 bg-[#17181c] border-b border-slate-800/80 z-30 shrink-0">
+            <div className="w-full flex items-center justify-between px-3 md:px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 bg-[#17181c] border-b border-slate-800/80 z-30 shrink-0">
               <div className="flex items-center gap-3">
                 {/* Menu button for History Sidebar */}
                 <button
@@ -2744,7 +2792,7 @@ export default function App() {
                 )}
 
                 {/* FIXED PROMPT DOCK (ChatGPT Style - Rigidly anchored at bottom, never moves on scroll) */}
-                <div className="w-full shrink-0 bg-[#17181c] border-t border-slate-800/80 px-2 sm:px-4 md:px-6 pt-2 pb-2.5 sm:pb-3.5 z-20 overflow-x-hidden">
+                <div className="w-full shrink-0 bg-[#17181c] border-t border-slate-800/80 px-2 sm:px-4 md:px-6 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-[max(0.875rem,env(safe-area-inset-bottom))] z-20 overflow-x-hidden">
                   <div className="max-w-3xl mx-auto w-full flex flex-col gap-1.5">
                     
                     {/* Attachment Preview thumbnail */}
