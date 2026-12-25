@@ -81,9 +81,9 @@ async function startServer() {
           ]
         });
       } catch (transcribeErr) {
-        console.log("gemini-3.5-transcribe failover to gemini-3.1-flash-lite");
+        console.log("gemini-3.5-transcribe failover to gemini-3.5-flash-lite");
         response = await ai.models.generateContent({
-          model: "gemini-3.1-flash-lite",
+          model: "gemini-3.5-flash-lite",
           contents: [
             {
               role: "user",
@@ -208,6 +208,7 @@ async function startServer() {
 
   // Circuit breaker tracker for models encountering 503 or quota limits
   const modelCooldowns = new Map<string, number>();
+  let searchGroundingCooldownUntil = 0;
 
   // Helper to handle 503 unavailable/high demand and 429 rate limit errors with rapid circuit-breaker fallback models
   const generateContentWithFallback = async (params: {
@@ -307,75 +308,101 @@ async function startServer() {
       }
     };
 
-    // Model fallback chain: only general text-chat models (exclude audio-only transcription models like gemini-3.5-transcribe)
-    const requestedModel = params.model || "gemini-3.1-flash-lite";
+    // Helper to extract concise error details for logs and cooldown decisions
+    const classifyError = (err: any) => {
+      const errStr = (err?.message || "") + " " + String(err) + " " + JSON.stringify(err || {});
+      const isQuota =
+        err?.status === 429 ||
+        errStr.includes("429") ||
+        errStr.includes("ResourceExhausted") ||
+        errStr.includes("RESOURCE_EXHAUSTED") ||
+        errStr.includes("quota");
+      const isDailyQuota =
+        isQuota &&
+        (errStr.includes("per day") || errStr.includes("daily") || errStr.includes("requests per day limit exceeded"));
+      const isHighDemand =
+        err?.status === 503 ||
+        errStr.includes("503") ||
+        errStr.includes("UNAVAILABLE") ||
+        errStr.includes("high demand") ||
+        errStr.includes("overloaded") ||
+        errStr.includes("spikes in demand");
+      const isNotFound = err?.status === 404 || errStr.includes("NOT_FOUND") || errStr.includes("is not found");
+      const isAuth =
+        err?.status === 403 ||
+        errStr.includes("PERMISSION_DENIED") ||
+        errStr.includes("API_KEY_INVALID");
+      const shortMsg = (err?.message || String(err)).split("\n")[0].slice(0, 180);
+      return { isQuota, isDailyQuota, isHighDemand, isNotFound, isAuth, shortMsg };
+    };
+
+    // Model fallback chain using current supported Gemini models (free-tier friendly)
+    const requestedModel = params.model || "gemini-helium";
     const allCandidates = [
       requestedModel,
-      "gemini-3.1-flash-lite",
-      "gemini-3.8-flash",
-      "gemini-flash-latest"
+      "gemini-helium",
+      "gemini-3.5-flash-lite",
+      "gemini-4-hydrogen"
     ].filter((m, i, arr) => arr.indexOf(m) === i && m !== "gemini-3.5-transcribe");
 
     const now = Date.now();
-    // Prioritize models that are not currently cooling down from a 503/high-demand or 429 error
-    const healthyModels = allCandidates.filter(m => (modelCooldowns.get(m) || 0) < now);
+    // Prioritize models that are not currently cooling down from a 503 or 429 error
+    const healthyModels = allCandidates.filter((m) => (modelCooldowns.get(m) || 0) < now);
     const candidateQueue = healthyModels.length > 0 ? healthyModels : allCandidates;
+    const allowToolsGlobally = Boolean(params.config?.tools?.length) && Date.now() >= searchGroundingCooldownUntil;
 
     let lastError: any = null;
 
-    // 1. First pass: Attempt with tools (e.g., Google Search grounding) across candidate models so real-time live info is prioritized
+    // Single smart pass per candidate:
+    // 1. Try with Google Search grounding (if tools requested and not in search cooldown).
+    // 2. If tool-enabled call fails (and isn't an auth error), retry the same model once without tools.
+    //    If plain call succeeds, cool down search grounding briefly so subsequent requests stay fast.
     for (let i = 0; i < candidateQueue.length; i++) {
       const currentModel = candidateQueue[i];
-      const useToolsOnModel = Boolean(params.config?.tools);
+
+      if (allowToolsGlobally) {
+        try {
+          console.log(`[Gemini] Trying model ${currentModel} (${i + 1}/${candidateQueue.length}) with search grounding`);
+          const response = await runModelCall(currentModel, true);
+          modelCooldowns.delete(currentModel);
+          return response;
+        } catch (toolErr: any) {
+          lastError = toolErr;
+          const info = classifyError(toolErr);
+          if (info.isAuth) throw toolErr;
+          console.warn(`[Gemini] ${currentModel} with tools failed (${info.shortMsg}); retrying without tools...`);
+          // Fall through to non-tool retry on the same model
+        }
+      }
 
       try {
-        console.log(`[Gemini] Trying model ${currentModel} (candidate ${i + 1}/${candidateQueue.length}) with tools:`, useToolsOnModel);
-        const response = await runModelCall(currentModel, useToolsOnModel);
-        console.log(`[Gemini] Model ${currentModel} succeeded!`);
-        if (modelCooldowns.has(currentModel)) {
-          modelCooldowns.delete(currentModel);
+        console.log(`[Gemini] Trying model ${currentModel} (${i + 1}/${candidateQueue.length}) without tools`);
+        const noToolResponse = await runModelCall(currentModel, false);
+        modelCooldowns.delete(currentModel);
+        if (allowToolsGlobally) {
+          // Tools failed on this model while plain generation worked — pause search grounding briefly to avoid wasted 429s
+          searchGroundingCooldownUntil = Date.now() + 5 * 60 * 1000;
         }
-        return response;
+        return noToolResponse;
       } catch (err: any) {
         lastError = err;
-        const errStr = (err?.message || "") + " " + String(err) + " " + JSON.stringify(err || {});
+        const info = classifyError(err);
+        if (info.isAuth) throw err;
 
-        console.log(`[Gemini] Failover from ${currentModel} to next candidate... (${err?.message || err})`);
-        const isHighDemandOrUnavailable =
-          errStr.includes("503") ||
-          errStr.includes("UNAVAILABLE") ||
-          errStr.includes("high demand") ||
-          errStr.includes("overloaded") ||
-          errStr.includes("spikes in demand");
-        const isQuota = errStr.includes("429") || errStr.includes("ResourceExhausted") || errStr.includes("quota") || errStr.includes("RESOURCE_EXHAUSTED");
-        const isDailyQuota = isQuota && (errStr.includes("per day") || errStr.includes("daily") || errStr.includes("requests per day limit exceeded"));
+        console.warn(`[Gemini] Failover from ${currentModel} to next candidate (${info.shortMsg})`);
 
-        if (isDailyQuota) {
+        if (info.isDailyQuota) {
           modelCooldowns.set(currentModel, Date.now() + 3600000);
-        } else if (isQuota) {
-          modelCooldowns.set(currentModel, Date.now() + 12000);
-        } else if (isHighDemandOrUnavailable) {
+        } else if (info.isQuota) {
+          modelCooldowns.set(currentModel, Date.now() + 20000);
+        } else if (info.isHighDemand) {
           modelCooldowns.set(currentModel, Date.now() + 30000);
+        } else if (info.isNotFound) {
+          modelCooldowns.set(currentModel, Date.now() + 3600000);
         }
 
         if (i < candidateQueue.length - 1) {
-          await new Promise((resolve) => setTimeout(resolve, 250));
-          continue;
-        }
-      }
-    }
-
-    // 2. Second pass: If all tool-enabled attempts failed, retry candidate models without tools so the user always gets a reliable response
-    if (params.config?.tools && params.config.tools.length > 0) {
-      for (let i = 0; i < candidateQueue.length; i++) {
-        const currentModel = candidateQueue[i];
-        try {
-          console.log(`[Gemini] Retrying ${currentModel} without tools...`);
-          const noToolResponse = await runModelCall(currentModel, false);
-          console.log(`[Gemini] Model ${currentModel} succeeded without tools!`);
-          return noToolResponse;
-        } catch (noToolErr: any) {
-          lastError = noToolErr;
+          await new Promise((resolve) => setTimeout(resolve, 200));
         }
       }
     }
@@ -392,7 +419,7 @@ async function startServer() {
       day: "numeric",
       timeZone: "Asia/Kolkata"
     });
-    const searchCandidates = ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-latest"];
+    const searchCandidates = ["gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen"];
     for (const modelName of searchCandidates) {
       try {
         const searchResp = await ai.models.generateContent({
@@ -595,7 +622,7 @@ ATTRACTIVE VISUAL FORMATTING & EMOJI PROTOCOL:
       }
 
       const response = await generateContentWithFallback({
-        model: "gemini-3.1-flash-lite",
+        model: "gemini-helium",
         contents,
         config: {
           systemInstruction,
@@ -670,7 +697,31 @@ ATTRACTIVE VISUAL FORMATTING & EMOJI PROTOCOL:
 
       res.json({ reply: replyText, suggestions: suggestions.slice(0, 4), sources });
     } catch (error: any) {
-      console.error("Error in text chat route:", error);
+      console.error("Error in text chat route:", error?.message || error);
+      const errStr = (error?.message || "") + " " + String(error) + " " + JSON.stringify(error || {});
+      if (
+        error?.status === 429 ||
+        errStr.includes("429") ||
+        errStr.includes("RESOURCE_EXHAUSTED") ||
+        errStr.includes("quota")
+      ) {
+        return res.status(429).json({
+          code: "RATE_LIMIT",
+          error:
+            "API rate limit / quota exceeded right now (429). Please wait a moment and try again, or attach a billing-enabled API key in Settings > Secrets for higher limits."
+        });
+      }
+      if (
+        error?.status === 403 ||
+        errStr.includes("PERMISSION_DENIED") ||
+        errStr.includes("API_KEY_INVALID")
+      ) {
+        return res.status(403).json({
+          code: "AUTH_ERROR",
+          error:
+            "The configured API key was rejected or lacks permission. Please verify your key in Settings > Secrets."
+        });
+      }
       res.status(500).json({ error: error.message || "Failed to generate chat response" });
     }
   });
@@ -969,12 +1020,12 @@ ${initialMemories.length > 0 ? `\nYour current permanent memories of this user:\
 
         try {
           session = await ai.live.connect({
-            model: "gemini-3.8-live",
+            model: "gemini-4-live",
             config: liveConfig,
             callbacks: liveCallbacks
           });
         } catch (liveModelErr) {
-          console.warn("Primary live model gemini-3.8-live failed, failing over to gemini-3.1-flash-live-preview:", liveModelErr);
+          console.warn("Primary live model gemini-4-live failed, failing over to gemini-3.1-flash-live-preview:", liveModelErr);
           session = await ai.live.connect({
             model: "gemini-3.1-flash-live-preview",
             config: liveConfig,

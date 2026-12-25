@@ -1656,9 +1656,18 @@ export default function App() {
       updateChatMessagesAndSync((prev) => [...prev, botMsg]);
     } catch (err: any) {
       console.error(err);
+      const rawMessage = typeof err?.message === "string" ? err.message : "";
+      const isQuotaOrAuth =
+        rawMessage.includes("429") ||
+        rawMessage.toLowerCase().includes("quota") ||
+        rawMessage.toLowerCase().includes("rate limit") ||
+        rawMessage.toLowerCase().includes("api key") ||
+        rawMessage.includes("Settings > Secrets");
       const errorMsg: ChatMessage = {
         sender: "bot",
-        content: "My connection fluctuated. Let us try sending that again.",
+        content: isQuotaOrAuth
+          ? rawMessage
+          : "My connection fluctuated. Let us try sending that again.",
         timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       };
       updateChatMessagesAndSync((prev) => [...prev, errorMsg]);
