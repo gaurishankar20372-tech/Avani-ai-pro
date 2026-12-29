@@ -111,97 +111,319 @@ async function startServer() {
     }
   });
 
-  // Image generation endpoint
+  const ALLOWED_ASPECT_RATIOS = new Set([
+    "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"
+  ]);
+
+  // Cache whether ai.interactions.create is supported for image models so we never waste a failing round-trip
+  let imageInteractionsUnsupported = false;
+
+  // Infer exact aspect ratio from prompt keywords if user left ratio as default
+  const inferAspectRatio = (prompt: string, requestedRatio?: string): string => {
+    if (requestedRatio && requestedRatio !== "1:1" && ALLOWED_ASPECT_RATIOS.has(requestedRatio)) {
+      return requestedRatio;
+    }
+    const lower = (prompt || "").toLowerCase();
+    const explicitMatch = lower.match(/\b(1:1|2:3|3:2|3:4|4:3|4:5|5:4|9:16|16:9|21:9)\b/);
+    if (explicitMatch && ALLOWED_ASPECT_RATIOS.has(explicitMatch[1])) {
+      return explicitMatch[1];
+    }
+    if (/\b(16:9|widescreen|youtube\s*thumbnail|desktop\s*wallpaper|banner|cinematic\s*wide|landscape)\b/i.test(lower)) {
+      return "16:9";
+    }
+    if (/\b(9:16|phone\s*wallpaper|mobile\s*wallpaper|reel|story|tiktok|shorts|vertical)\b/i.test(lower)) {
+      return "9:16";
+    }
+    if (/\b(portrait|headshot|3:4)\b/i.test(lower)) {
+      return "3:4";
+    }
+    return requestedRatio && ALLOWED_ASPECT_RATIOS.has(requestedRatio) ? requestedRatio : "1:1";
+  };
+
+  // Strip conversational command fillers or translate non-English/context prompts for crisp visual accuracy
+  const prepareAccurateImagePrompt = async (
+    rawPrompt: string,
+    history?: { role?: string; content?: string }[],
+    hasSourceImage?: boolean
+  ): Promise<string> => {
+    const trimmed = (rawPrompt || "").trim();
+    if (!trimmed) return "";
+
+    const hasNonAscii = /[^\x00-\x7F]/.test(trimmed);
+    const hasHinglish = /\b(ek|banao|bana|tasveer|karo|kardo|karna|chahiye|mein|me|aur|ke|ki|ka|ko|se|par|wal[aei]|sundar|khoobsurat|jisme|jahan|pehle|iska|iski|iske)\b/i.test(trimmed);
+    const hasContextRef = /\b(it|this|that|above|previous|last\s+one|same|isko|ise|isiko|isme|usse)\b/i.test(trimmed) && !hasSourceImage;
+
+    // Fast path (0ms overhead): Pure English prompt with no context pronoun — just strip conversational command prefix
+    if (!hasNonAscii && !hasHinglish && !hasContextRef) {
+      const cleaned = trimmed
+        .replace(/^(please\s+|can you\s+|could you\s+|avani[,:\s]+)?(generate|create|make|draw|paint|sketch|render|design)\s+(me\s+)?(an?\s+|some\s+)?(image|picture|pic|photo|artwork|illustration|drawing)\s+(of|about|showing|with)?\s*/i, "")
+        .replace(/^(imagine|draw|paint|sketch|generate image|create image)\s*[:\-]?\s*/i, "")
+        .trim();
+      return cleaned || trimmed;
+    }
+
+    // Precision path (~250ms with minimal thinking): Translate Hindi/Hinglish or resolve context accurately into an exact English visual prompt
+    try {
+      const recentContext = Array.isArray(history) && history.length > 0
+        ? history
+            .slice(-3)
+            .map((h) => `${h.role === "assistant" ? "Avani" : "User"}: ${(h.content || "").slice(0, 200)}`)
+            .join("\n")
+        : "";
+
+      const promptInput = recentContext
+        ? `Recent context:\n${recentContext}\n\nUser's image request: "${trimmed}"`
+        : `User's image request: "${trimmed}"`;
+
+      const refined = await ai.interactions.create({
+        model: "gemini-helium",
+        input: promptInput,
+        system_instruction:
+          "Convert the user's request into a single, crystal-clear, highly accurate English image generation prompt. Preserve EVERY exact detail, object, count, color, emotion, style, and quoted text they asked for (if they asked for Hindi/English text inside the image, keep that exact quoted text). Do NOT invent unrelated subjects or fluff. Output ONLY the final English prompt text, nothing else.",
+        generation_config: { thinking_level: "minimal" },
+        store: false
+      } as any);
+
+      const out = refined.output_text?.trim();
+      if (out && out.length > 3) {
+        return out.replace(/^["']|["']$/g, "");
+      }
+    } catch (refineErr: any) {
+      console.warn("[ImageGen] Prompt refinement skipped (using original prompt):", refineErr?.message || refineErr);
+    }
+
+    return trimmed;
+  };
+
+  // Shared Gemini image generation & editing helper using Interactions API (gemini-3.1-flash-lite-image)
+  const generateImageWithGemini = async (options: {
+    prompt: string;
+    aspectRatio?: string;
+    sourceImage?: string;
+    mimeType?: string;
+    highQuality?: boolean;
+    history?: { role?: string; content?: string }[];
+  }): Promise<{ imageDataUrl: string; caption?: string; aspectRatio: string; effectivePrompt: string }> => {
+    const startTime = Date.now();
+    const rawPrompt = options.prompt.trim();
+    const hasSourceImage = Boolean(options.sourceImage && typeof options.sourceImage === "string");
+    const resolvedAspectRatio = inferAspectRatio(rawPrompt, options.aspectRatio);
+    const accuratePrompt = await prepareAccurateImagePrompt(rawPrompt, options.history, hasSourceImage);
+
+    const cleanBase64 = hasSourceImage
+      ? options.sourceImage!.replace(/^data:[^;]+;base64,/, "")
+      : "";
+    const resolvedSourceMime =
+      options.mimeType && options.mimeType.startsWith("image/")
+        ? options.mimeType
+        : "image/jpeg";
+
+    // Build Interactions API input (string for text-to-image, typed blocks for image editing)
+    const interactionInput: any = hasSourceImage
+      ? [
+          {
+            type: "image",
+            data: cleanBase64,
+            mime_type: resolvedSourceMime
+          },
+          {
+            type: "text",
+            text: accuratePrompt
+          }
+        ]
+      : accuratePrompt;
+
+    const targetModel = options.highQuality ? "gemini-nano-banana-3" : "gemini-3.1-flash-lite-image";
+    const responseFormat: any = options.highQuality
+      ? { type: "image", aspect_ratio: resolvedAspectRatio, image_size: "1K" }
+      : { type: "image", aspect_ratio: resolvedAspectRatio };
+
+    console.log(
+      `[ImageGen] Running ${hasSourceImage ? "edit" : "generation"} with ${targetModel} (${resolvedAspectRatio}): "${accuratePrompt.slice(0, 120)}"`
+    );
+
+    if (!imageInteractionsUnsupported || options.highQuality) {
+      try {
+        const interaction = await ai.interactions.create({
+          model: targetModel,
+          input: interactionInput,
+          response_format: responseFormat,
+          store: false
+        } as any);
+
+        let imgData = interaction.output_image?.data;
+        let imgMime = interaction.output_image?.mime_type || "image/png";
+
+        if (!imgData && Array.isArray(interaction.steps)) {
+          for (const step of interaction.steps as any[]) {
+            if (step.type === "model_output" && Array.isArray(step.content)) {
+              for (const block of step.content) {
+                if (block.type === "image" && block.data) {
+                  imgData = block.data;
+                  imgMime = block.mime_type || imgMime;
+                  break;
+                }
+              }
+            }
+            if (imgData) break;
+          }
+        }
+
+        if (imgData) {
+          console.log(`[ImageGen] Completed via Interactions API in ${Date.now() - startTime}ms`);
+          return {
+            imageDataUrl: `data:${imgMime};base64,${imgData}`,
+            caption: interaction.output_text?.trim() || undefined,
+            aspectRatio: resolvedAspectRatio,
+            effectivePrompt: accuratePrompt
+          };
+        }
+      } catch (interErr: any) {
+        const interMsg = (interErr?.message || "") + " " + String(interErr);
+        if (
+          interErr?.status === 403 ||
+          interMsg.includes("PERMISSION_DENIED") ||
+          interMsg.includes("API_KEY_INVALID")
+        ) {
+          throw interErr;
+        }
+        if (interErr?.status === 400 || interErr?.status === 404 || interMsg.includes("not supported")) {
+          imageInteractionsUnsupported = true;
+        }
+        console.warn(
+          `[ImageGen] Interactions API call on ${targetModel} failed, trying direct generateContent:`,
+          interErr?.message || interErr
+        );
+      }
+    }
+
+    // Fast fallback: direct generateContent with gemini-3.1-flash-lite-image
+    const fallbackContents: any = hasSourceImage
+      ? {
+          parts: [
+            { inlineData: { data: cleanBase64, mimeType: resolvedSourceMime } },
+            { text: accuratePrompt }
+          ]
+        }
+      : { parts: [{ text: accuratePrompt }] };
+
+    const genResponse = await ai.models.generateContent({
+      model: "gemini-3.1-flash-lite-image",
+      contents: fallbackContents,
+      config: {
+        imageConfig: {
+          aspectRatio: resolvedAspectRatio
+        }
+      } as any
+    });
+
+    for (const cand of (genResponse as any).candidates || []) {
+      for (const part of cand.content?.parts || []) {
+        if (part.inlineData?.data) {
+          const mime = part.inlineData.mimeType || "image/png";
+          console.log(`[ImageGen] Completed via generateContent fallback in ${Date.now() - startTime}ms`);
+          return {
+            imageDataUrl: `data:${mime};base64,${part.inlineData.data}`,
+            caption: genResponse.text?.trim() || undefined,
+            aspectRatio: resolvedAspectRatio,
+            effectivePrompt: accuratePrompt
+          };
+        }
+      }
+    }
+
+    throw new Error("No generated image was returned by Gemini.");
+  };
+
+  // Detect clear image generation or editing intent from natural user messages
+  const detectImageIntent = (msg: string, hasImageAttachment: boolean): boolean => {
+    const text = (msg || "").trim();
+    if (!text) return false;
+    const lower = text.toLowerCase();
+
+    // Avoid triggering on explanatory questions *about* image generation
+    const isMetaQuestion =
+      /\b(what is|how does|how do|explain|tutorial|why does|can you explain|kya hota|kaise kaam)\b/i.test(lower) &&
+      !/\b(generate|create|make|draw|paint|design|render|banao|banaye|bana do|बनाओ|बनाएं|बना दें)\b/i.test(lower);
+    if (isMetaQuestion) return false;
+
+    // English generation triggers
+    const engGenPattern =
+      /\b(generate|create|make|draw|paint|sketch|render|illustrate|design)\s+(me\s+)?(an?\s+|some\s+)?(hd\s+|4k\s+|realistic\s+|anime\s+|cute\s+|beautiful\s+|cyberpunk\s+|futuristic\s+|cartoon\s+|watercolor\s+|oil\s+painting\s+|3d\s+|digital\s+)?(image|picture|pic|photo|artwork|illustration|portrait|wallpaper|logo|poster|avatar|drawing|art|scene)\b/i;
+    const prefixGenPattern = /^(imagine|draw|paint|sketch|generate image|create image)\s*[:\-]?\s+.+/i;
+
+    // Hindi / Hinglish triggers
+    const hindiGenPattern =
+      /(तस्वीर|फोटो|इमेज|चित्र|वॉलपेपर|लोगो|पेंटिंग|स्केच).{0,35}(बनाओ|बनाएं|बनाइए|बना दो|बना दें|बना के दो|बना के दें|जनरेट करो|जनरेट करें|तैयार करो|तैयार करें|ड्रॉ करो)|((बनाओ|बना दो|बना दें|जनरेट करो)\s*(एक\s+)?(तस्वीर|फोटो|इमेज|चित्र))/i;
+    const hinglishGenPattern =
+      /\b(ek\s+)?(image|photo|pic|picture|tasveer|wallpaper|logo|art|drawing|portrait)\s+(banao|bana\s+do|bana\s+de|bana\s+ke\s+do|bana\s+ke\s+de|banaiye|generate\s+karo|create\s+karo|draw\s+karo)\b|\b(banao|generate\s+karo|draw\s+karo)\s+(ek\s+)?(image|photo|pic|picture|tasveer)\b/i;
+
+    if (engGenPattern.test(lower) || prefixGenPattern.test(lower) || hindiGenPattern.test(text) || hinglishGenPattern.test(lower)) {
+      return true;
+    }
+
+    // Editing intent when user attached an image
+    if (hasImageAttachment) {
+      const editPattern =
+        /\b(edit|modify|change|transform|turn into|convert to|remove|add|replace|restyle|make it|colorize|upscale|बदलो|बदल दो|हटाओ|जोड़ो|एडिट|बना दो|बना दें)\b/i;
+      if (editPattern.test(text)) {
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  // Image generation & editing endpoint
   app.post("/api/generate-image", async (req, res) => {
     try {
-      const { prompt } = req.body;
+      const { prompt, aspectRatio, image, mimeType, highQuality } = req.body;
       if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
         return res.status(400).json({ error: "A prompt description is required." });
       }
 
-      // Automatically enhance prompt with premium photographic / artistic descriptors for advanced, stunning results
-      const lowerPrompt = prompt.toLowerCase();
-      let enhancedPrompt = prompt;
-      if (!lowerPrompt.includes("photorealistic") && !lowerPrompt.includes("hyperrealistic") && !lowerPrompt.includes("cinematic")) {
-        if (lowerPrompt.includes("photo") || lowerPrompt.includes("portrait") || lowerPrompt.includes("scenery") || lowerPrompt.includes("nature") || lowerPrompt.includes("realistic")) {
-          enhancedPrompt = `${prompt}, professional award-winning photography, extremely high-fidelity, stunning composition, cinematic natural lighting, captured on 35mm lens, crisp details, highly detailed textures, absolute masterpiece`;
-        } else if (lowerPrompt.includes("anime") || lowerPrompt.includes("art") || lowerPrompt.includes("illustration") || lowerPrompt.includes("drawing") || lowerPrompt.includes("cartoon")) {
-          enhancedPrompt = `${prompt}, stunning digital illustration, masterfully composed, highly aesthetic colors, clean lines, intricate details, trending on artstation`;
-        } else {
-          enhancedPrompt = `${prompt}, highly aesthetic, professional presentation, beautiful balanced composition, vivid details, 8k resolution, stunning cinematic lighting`;
-        }
-      }
+      const result = await generateImageWithGemini({
+        prompt,
+        aspectRatio,
+        sourceImage: image,
+        mimeType,
+        highQuality: Boolean(highQuality)
+      });
 
-      console.log("Generating beautiful image with enhanced prompt:", enhancedPrompt);
-      let response;
-      try {
-        response = await ai.models.generateImages({
-          model: "imagen-3.0-generate-002",
-          prompt: enhancedPrompt,
-          config: {
-            numberOfImages: 1,
-            outputMimeType: "image/jpeg",
-            aspectRatio: "1:1",
-          },
-        });
-        if (response.generatedImages && response.generatedImages.length > 0) {
-          const imageBytes = response.generatedImages[0].image.imageBytes;
-          return res.json({
-            success: true,
-            image: `data:image/jpeg;base64,${imageBytes}`
-          });
-        }
-      } catch (imagenErr: any) {
-        console.warn("Primary imagen-3.0-generate-002 failed, trying fallback model 'gemini-3.1-flash-lite-image'...", imagenErr);
-        try {
-          const genResponse = await ai.models.generateContent({
-            model: "gemini-3.1-flash-lite-image",
-            contents: {
-              parts: [{ text: enhancedPrompt }]
-            },
-            config: {
-              imageConfig: {
-                aspectRatio: "1:1"
-              }
-            }
-          });
-          for (const cand of (genResponse as any).candidates || []) {
-            for (const part of cand.content?.parts || []) {
-              if (part.inlineData?.data) {
-                const mime = part.inlineData.mimeType || "image/png";
-                return res.json({
-                  success: true,
-                  image: `data:${mime};base64,${part.inlineData.data}`
-                });
-              }
-            }
-          }
-        } catch (liteImgErr: any) {
-          console.warn("Fallback gemini-3.1-flash-lite-image also failed, trying imagen-4.0-generate-001:", liteImgErr);
-          response = await ai.models.generateImages({
-            model: "imagen-4.0-generate-001",
-            prompt: enhancedPrompt,
-            config: {
-              numberOfImages: 1,
-              outputMimeType: "image/jpeg",
-              aspectRatio: "1:1",
-            },
-          });
-          if (response.generatedImages && response.generatedImages.length > 0) {
-            const imageBytes = response.generatedImages[0].image.imageBytes;
-            return res.json({
-              success: true,
-              image: `data:image/jpeg;base64,${imageBytes}`
-            });
-          }
-        }
-      }
-
-      throw new Error("No generated image was returned by Gemini Imagen model.");
+      return res.json({
+        success: true,
+        image: result.imageDataUrl,
+        caption: result.caption,
+        aspectRatio: result.aspectRatio
+      });
     } catch (error: any) {
-      console.error("Imagen generation error:", error);
+      console.error("Image generation error:", error?.message || error);
+      const errStr = (error?.message || "") + " " + String(error);
+      if (
+        error?.status === 429 ||
+        errStr.includes("429") ||
+        errStr.includes("RESOURCE_EXHAUSTED") ||
+        errStr.includes("quota")
+      ) {
+        return res.status(429).json({
+          code: "RATE_LIMIT",
+          error:
+            "Image generation quota/rate limit reached right now (429). Please verify your paid API key in Settings > Secrets or retry shortly."
+        });
+      }
+      if (
+        error?.status === 403 ||
+        errStr.includes("PERMISSION_DENIED") ||
+        errStr.includes("API_KEY_INVALID")
+      ) {
+        return res.status(403).json({
+          code: "AUTH_ERROR",
+          error:
+            "The configured API key lacks permission for image generation. Please select a paid API key in Settings > Secrets."
+        });
+      }
       return res.status(500).json({
-        error: error.message || "Failed to generate image. Please check API key/permissions."
+        error: error?.message || "Failed to generate image. Please check API key/permissions."
       });
     }
   });
@@ -462,10 +684,10 @@ async function startServer() {
     res.json({ ok: true, status: "live", timestamp: Date.now() });
   });
 
-  // Text-based chat endpoint for Chat Mode
+  // Text-based chat endpoint for Chat Mode (supports both conversation and image generation/editing)
   app.post("/api/chat", async (req, res) => {
     try {
-      const { message, history, memories, image, mimeType, deepAnswers } = req.body;
+      const { message, history, memories, image, mimeType, deepAnswers, generateImage, aspectRatio } = req.body;
       const initialMemories: string[] = memories || [];
 
       const nowIST = new Date().toLocaleString("en-IN", {
@@ -482,8 +704,65 @@ async function startServer() {
       const rawMsg = (message || "").trim();
       const hasDevanagari = /[\u0900-\u097F]/.test(rawMsg);
       const hasRomanLetters = /[a-zA-Z]/.test(rawMsg);
-      const hinglishMarkers = /\b(kya|kaise|kaisi|hai|hain|mein|main|aap|tum|mujhe|batao|bataiye|karo|karna|kyu|kyun|kahan|kab|kaun|accha|theek|nahi|haan|abhi|duniya|hal|haal|khabar|samachar)\b/i;
+      const hinglishMarkers = /\b(kya|kaise|kaisi|hai|hain|mein|main|aap|tum|mujhe|batao|bataiye|karo|karna|kyu|kyun|kahan|kab|kaun|accha|theek|nahi|haan|abhi|duniya|hal|haal|khabar|samachar|banao|tasveer)\b/i;
       const isHinglish = !hasDevanagari && hasRomanLetters && hinglishMarkers.test(rawMsg);
+
+      // Handle explicit Image Mode or natural-language image generation / editing requests directly
+      const isImageAttachment = Boolean(image && (!mimeType || String(mimeType).startsWith("image/")));
+      const wantsGeneratedImage = Boolean(generateImage) || detectImageIntent(rawMsg, isImageAttachment);
+
+      if (wantsGeneratedImage) {
+        const imgResult = await generateImageWithGemini({
+          prompt: rawMsg,
+          aspectRatio: typeof aspectRatio === "string" ? aspectRatio : "1:1",
+          sourceImage: isImageAttachment ? image : undefined,
+          mimeType: isImageAttachment ? mimeType : undefined,
+          history: Array.isArray(history) ? history : undefined
+        });
+
+        let replyText = "";
+        let suggestions: string[] = [];
+        if (hasDevanagari) {
+          replyText = isImageAttachment
+            ? `✨ लीजिए! मैंने आपके निर्देश के अनुसार यह इमेज एडिट कर दी है:`
+            : `🎨 लीजिए! मैंने आपके लिए यह इमेज तैयार कर दी है:`;
+          suggestions = [
+            "इसे और ज़्यादा सिनेमैटिक और रियलिस्टिक बनाओ",
+            "बैकग्राउंड में सुनहरा सूर्यास्त जोड़ो",
+            "इसकी 16:9 वाइडस्क्रीन इमेज बनाओ",
+            "वॉटरकलर आर्ट स्टाइल में बनाओ"
+          ];
+        } else if (isHinglish) {
+          replyText = isImageAttachment
+            ? `✨ Lijiye! Maine aapke instruction ke hisaab se image edit kar di hai:`
+            : `🎨 Lijiye! Maine aapke liye yeh image bana di hai:`;
+          suggestions = [
+            "Ise aur zyada cinematic aur realistic banao",
+            "Background mein golden sunset lighting add karo",
+            "Iska 16:9 widescreen version banao",
+            "Ise anime ya digital art style mein banao"
+          ];
+        } else {
+          replyText = isImageAttachment
+            ? `✨ Here is your edited image based on your instructions:`
+            : `🎨 Here is the image I created for you:`;
+          suggestions = [
+            "Make it more cinematic with dramatic lighting",
+            "Create an anime / studio art version of this",
+            "Generate a 16:9 widescreen wallpaper version",
+            "Add vibrant sunset colors to the scene"
+          ];
+        }
+
+        return res.json({
+          reply: replyText,
+          generatedImage: imgResult.imageDataUrl,
+          generatedPrompt: rawMsg,
+          aspectRatio: imgResult.aspectRatio,
+          suggestions,
+          sources: []
+        });
+      }
 
       let languageDirective = "";
       if (hasDevanagari) {
@@ -829,6 +1108,7 @@ Personality & Rules:
 - CHAT MODE CAPABILITY: If the user says they want to switch to a text chat, chat using text, open the text messaging chatroom, or similar requests, you must call the 'switchToChatMode' tool. If they ask to switch back or go back to voice mode where they can speak to you directly, call 'switchToVoiceMode'.
 - WRITE OR EXPLAIN ANSWER: If the user asks a question and specifically asks you to "write the answer", "write it down", "put it in chat", "send it as a message", "show me on screen", or similar, you MUST call 'switchToChatMode' and provide the complete, detailed, beautifully formatted answer in the 'answerToWrite' parameter (in the user's language).
   CRITICAL: When you call 'switchToChatMode' with 'answerToWrite', your verbal voice response must ONLY be a single, brief 1-sentence spoken confirmation in the user's language. NEVER repeat, read aloud, or recite the written content in your voice or audio output, because it is already displayed on the chat screen.
+- IMAGE GENERATION CAPABILITY: If the user asks you to generate, create, draw, paint, or design an image, picture, logo, wallpaper, or illustration ("तस्वीर बनाओ", "फोटो बनाओ", "generate an image", "draw a picture"), call the 'generateImage' tool with a detailed English prompt and optional aspectRatio, then confirm briefly in 1 sentence in the user's language that the image has been created on screen.
 ${initialMemories.length > 0 ? `\nYour current permanent memories of this user:\n${initialMemories.map((m, i) => `${i + 1}. "${m}"`).join("\n")}` : ""}`,
           tools: [
             {
@@ -915,6 +1195,24 @@ ${initialMemories.length > 0 ? `\nYour current permanent memories of this user:\
                     properties: {},
                     required: []
                   }
+                },
+                {
+                  name: "generateImage",
+                  description: "Generates an AI image from a descriptive prompt and displays it to the user in Chat Mode. Call this whenever the user asks you to generate, create, draw, paint, or design an image or picture.",
+                  parameters: {
+                    type: Type.OBJECT,
+                    properties: {
+                      prompt: {
+                        type: Type.STRING,
+                        description: "Detailed visual description in English of the image to generate."
+                      },
+                      aspectRatio: {
+                        type: Type.STRING,
+                        description: "Optional aspect ratio: '1:1', '16:9', '9:16', '4:3', or '3:4'."
+                      }
+                    },
+                    required: ["prompt"]
+                  }
                 }
               ]
             }
@@ -941,26 +1239,66 @@ ${initialMemories.length > 0 ? `\nYour current permanent memories of this user:\
               clientWs.send(JSON.stringify({ type: "interrupted" }));
             }
 
-            // 3. Tool Calls (Intercept server-side 'getCurrentInformation' directly for instant real-time web lookup, forward UI tools to client)
+            // 3. Tool Calls (Intercept server-side 'getCurrentInformation' & 'generateImage', forward UI tools to client)
             if (message.toolCall) {
               console.log("Received toolCall from Gemini:", JSON.stringify(message.toolCall));
               const allCalls = message.toolCall.functionCalls || [];
-              const serverCalls = allCalls.filter((c: any) => c.name === "getCurrentInformation");
-              const clientCalls = allCalls.filter((c: any) => c.name !== "getCurrentInformation");
+              const serverCalls = allCalls.filter(
+                (c: any) => c.name === "getCurrentInformation" || c.name === "generateImage"
+              );
+              const clientCalls = allCalls.filter(
+                (c: any) => c.name !== "getCurrentInformation" && c.name !== "generateImage"
+              );
 
               if (serverCalls.length > 0 && session) {
                 const serverResponses: any[] = [];
                 for (const sCall of serverCalls) {
-                  const query = String((sCall.args as any)?.query || "current world situation latest news today");
-                  console.log(`[LiveSearch] Executing real-time Google Search for Live Voice query: "${query}"`);
-                  const liveData = await fetchLiveCurrentContext(query);
-                  serverResponses.push({
-                    id: sCall.id,
-                    name: sCall.name,
-                    response: {
-                      output: liveData.summary || `Current real-time search completed as of ${nowLiveIST}. Provide the latest current facts to the user in their spoken language.`
+                  if (sCall.name === "getCurrentInformation") {
+                    const query = String((sCall.args as any)?.query || "current world situation latest news today");
+                    console.log(`[LiveSearch] Executing real-time Google Search for Live Voice query: "${query}"`);
+                    const liveData = await fetchLiveCurrentContext(query);
+                    serverResponses.push({
+                      id: sCall.id,
+                      name: sCall.name,
+                      response: {
+                        output: liveData.summary || `Current real-time search completed as of ${nowLiveIST}. Provide the latest current facts to the user in their spoken language.`
+                      }
+                    });
+                  } else if (sCall.name === "generateImage") {
+                    const imgPrompt = String((sCall.args as any)?.prompt || "A beautiful artistic illustration");
+                    const imgAspect = String((sCall.args as any)?.aspectRatio || "1:1");
+                    console.log(`[LiveImageGen] Generating image for Live Voice query: "${imgPrompt}"`);
+                    try {
+                      const imgRes = await generateImageWithGemini({
+                        prompt: imgPrompt,
+                        aspectRatio: imgAspect
+                      });
+                      if (clientWs.readyState === 1) {
+                        clientWs.send(JSON.stringify({
+                          type: "generated_image",
+                          image: imgRes.imageDataUrl,
+                          prompt: imgPrompt,
+                          aspectRatio: imgRes.aspectRatio
+                        }));
+                      }
+                      serverResponses.push({
+                        id: sCall.id,
+                        name: sCall.name,
+                        response: {
+                          output: `Image successfully generated for "${imgPrompt}" and displayed on the user's screen in Chat Mode. Briefly confirm in 1 short sentence.`
+                        }
+                      });
+                    } catch (imgErr: any) {
+                      console.error("[LiveImageGen] Failed:", imgErr?.message || imgErr);
+                      serverResponses.push({
+                        id: sCall.id,
+                        name: sCall.name,
+                        response: {
+                          output: `Image generation failed: ${imgErr?.message || "API error"}. Apologize briefly in the user's language.`
+                        }
+                      });
                     }
-                  });
+                  }
                 }
                 try {
                   if (typeof session.sendToolResponse === "function") {

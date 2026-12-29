@@ -51,7 +51,9 @@ import {
   Copy,
   Heart,
   ThumbsUp,
-  Newspaper
+  Newspaper,
+  Download,
+  Wand2
 } from "lucide-react";
 import { SoundWave } from "./components/SoundWave";
 import { MarkdownRenderer } from "./components/MarkdownRenderer";
@@ -70,6 +72,8 @@ interface ChatMessage {
   content: string;
   timestamp: string;
   image?: string;
+  generatedImage?: string;
+  generatedPrompt?: string;
   fileName?: string;
   fileType?: string;
   isVoiceTemp?: boolean;
@@ -114,6 +118,48 @@ export default function App() {
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [chatThinkingLabel, setChatThinkingLabel] = useState("Thinking...");
   const chatThinkingSequenceRef = useRef<string[]>(["Thinking...", "Searching...", "Cooking..."]);
+  const [isImageMode, setIsImageMode] = useState(false);
+  const [imageAspectRatio, setImageAspectRatio] = useState<"1:1" | "16:9" | "9:16" | "4:3" | "3:4">("1:1");
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+
+  // Safe localStorage writer that avoids crashing on QuotaExceededError with base64 images
+  const safePersistMessages = (messagesToSave: ChatMessage[]) => {
+    try {
+      localStorage.setItem("avani_chat_messages", JSON.stringify(messagesToSave));
+    } catch {
+      try {
+        const stripped = messagesToSave.map((m, idx) => {
+          const isLatest = idx === messagesToSave.length - 1;
+          if (isLatest) return m;
+          const { generatedImage: _g, image: _i, ...rest } = m;
+          return rest;
+        });
+        localStorage.setItem("avani_chat_messages", JSON.stringify(stripped));
+      } catch {
+        try {
+          const textOnly = messagesToSave.map(({ generatedImage: _g, image: _i, ...rest }) => rest);
+          localStorage.setItem("avani_chat_messages", JSON.stringify(textOnly));
+        } catch (err) {
+          console.warn("Unable to persist chat messages to localStorage:", err);
+        }
+      }
+    }
+  };
+
+  const downloadGeneratedImage = (dataUrl: string, filenamePrefix = "avani-ai-image") => {
+    try {
+      const extMatch = dataUrl.match(/^data:image\/([a-zA-Z0-9+.-]+);/);
+      const ext = extMatch ? (extMatch[1] === "jpeg" ? "jpg" : extMatch[1]) : "png";
+      const link = document.createElement("a");
+      link.href = dataUrl;
+      link.download = `${filenamePrefix}-${Date.now()}.${ext}`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err) {
+      console.error("Failed to download image:", err);
+    }
+  };
 
   // Camera & Image Upload States
   const [isCameraActive, setIsCameraActive] = useState(false);
@@ -194,12 +240,12 @@ export default function App() {
         if (prev && prev.sender === current.sender) {
           const prevContent = prev.content.trim().toLowerCase();
           const currContent = current.content.trim().toLowerCase();
-          // If identical content, skip
-          if (prevContent === currContent) {
+          // If identical content and no distinct media attachments, skip
+          if (prevContent === currContent && !current.generatedImage && !current.image && !prev.generatedImage) {
             continue;
           }
           // If one message is a substring of the other and both are non-trivial (>20 chars), keep the longer / more complete one
-          if (prevContent.length > 20 && currContent.length > 20 && (prevContent.includes(currContent) || currContent.includes(prevContent))) {
+          if (prevContent.length > 20 && currContent.length > 20 && !current.generatedImage && !prev.generatedImage && (prevContent.includes(currContent) || currContent.includes(prevContent))) {
             if (currContent.length > prevContent.length) {
               resolved[resolved.length - 1] = current;
             }
@@ -213,11 +259,7 @@ export default function App() {
     chatMessagesRef.current = resolved;
     setChatMessages(resolved);
 
-    try {
-      localStorage.setItem("avani_chat_messages", JSON.stringify(resolved));
-    } catch (e) {
-      console.error(e);
-    }
+    safePersistMessages(resolved);
 
     const activeId = currentSessionIdRef.current;
     if (activeId) {
@@ -310,8 +352,16 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem("avani_chat_sessions", JSON.stringify(chatSessions));
-    } catch (e) {
-      console.error(e);
+    } catch {
+      try {
+        const compactSessions = chatSessions.map((s) => ({
+          ...s,
+          messages: s.messages.map(({ generatedImage: _g, image: _i, ...rest }) => rest)
+        }));
+        localStorage.setItem("avani_chat_sessions", JSON.stringify(compactSessions));
+      } catch (e) {
+        console.warn("Unable to persist chat sessions to localStorage:", e);
+      }
     }
   }, [chatSessions]);
 
@@ -424,20 +474,49 @@ export default function App() {
     }
   };
 
-  // Handle local file upload supporting images, audio, video, documents
+  // Handle local file upload supporting images (auto-resized for fast upload), audio, video, documents
   const handleMediaUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      setUploadedFileName(file.name);
-      setUploadedFileType(file.type || "application/octet-stream");
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        if (typeof reader.result === "string") {
-          setCapturedImage(reader.result);
-        }
-      };
-      reader.readAsDataURL(file);
-    }
+    if (!file) return;
+    setUploadedFileName(file.name);
+    setUploadedFileType(file.type || "application/octet-stream");
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result !== "string") return;
+      const dataUrl = reader.result;
+      if (file.type.startsWith("image/") && dataUrl.length > 350_000) {
+        const imgEl = new window.Image();
+        imgEl.onload = () => {
+          const maxDim = 1280;
+          let { width, height } = imgEl;
+          if (width > maxDim || height > maxDim) {
+            if (width >= height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(imgEl, 0, 0, width, height);
+            setCapturedImage(canvas.toDataURL("image/jpeg", 0.88));
+            setUploadedFileType("image/jpeg");
+            return;
+          }
+          setCapturedImage(dataUrl);
+        };
+        imgEl.onerror = () => setCapturedImage(dataUrl);
+        imgEl.src = dataUrl;
+      } else {
+        setCapturedImage(dataUrl);
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   // Speech to Text Direct Transcription (Dual-Engine: Continuous Web Speech API + Gemini Multimodal Audio Transcribe Fallback)
@@ -1334,6 +1413,29 @@ export default function App() {
             handleToolCall(msg.toolCall);
           }
 
+          if (msg.type === "generated_image" && msg.image) {
+            const promptText = String(msg.prompt || "AI generated image").trim();
+            updateChatMessagesAndSync((prev) => [
+              ...prev,
+              {
+                sender: "bot",
+                content: `🎨 Here is the image I created for **"${promptText}"**:`,
+                generatedImage: msg.image,
+                generatedPrompt: promptText,
+                timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+                suggestions: [
+                  "Make it more cinematic with dramatic lighting",
+                  "Create a 16:9 widescreen version",
+                  "Turn it into vibrant anime style"
+                ]
+              }
+            ]);
+            setAppMode("chat");
+            setNotification({
+              message: `Avani created an image for "${promptText.slice(0, 40)}"`
+            });
+          }
+
           if (msg.type === "session_closed" || (msg.type === "status" && msg.status === "session_closed")) {
             console.log("Session was closed by server.");
             disconnectSession();
@@ -1508,6 +1610,14 @@ export default function App() {
       lower.includes("लिखो") ||
       lower.includes("लिखें");
 
+    const isImageGenQuery =
+      isImageMode ||
+      /\b(generate|create|make|draw|paint|sketch|render|illustrate|design)\s+(me\s+)?(an?\s+|some\s+)?(hd\s+|4k\s+|realistic\s+|anime\s+|cute\s+|beautiful\s+|cyberpunk\s+|futuristic\s+|cartoon\s+|watercolor\s+|3d\s+|digital\s+)?(image|picture|pic|photo|artwork|illustration|portrait|wallpaper|logo|poster|avatar|drawing|art|scene)\b/i.test(lower) ||
+      /(तस्वीर|फोटो|इमेज|चित्र|वॉलपेपर|लोगो|पेंटिंग).{0,20}(बनाओ|बनाएं|जनरेट|ड्रॉ)|(image|photo|tasveer)\s+(banao|bana\s+do|generate\s+karo)/i.test(promptText || "");
+
+    if (isImageGenQuery) {
+      return ["Imagining...", "Creating image...", "Refining..."];
+    }
     if (hasMedia) {
       return ["Analyzing...", "Thinking...", "Cooking..."];
     }
@@ -1569,19 +1679,22 @@ export default function App() {
     setIsChatLoading(true);
 
     try {
-      const historyToSend = chatMessages.map(msg => ({
+      const relevantMsgs = isImageMode ? chatMessages.slice(-3) : chatMessages;
+      const historyToSend = relevantMsgs.map(msg => ({
         role: msg.sender === "bot" ? "assistant" : "user",
-        content: msg.content
+        content: isImageMode ? msg.content.slice(0, 220) : msg.content
       }));
 
       const base = getBackendUrl();
       const requestPayload = {
         message: text,
         history: historyToSend,
-        memories: memories,
+        memories: isImageMode ? [] : memories,
         image: currentCapturedImage,
         mimeType: currentCapturedImage ? (currentFileType || "image/jpeg") : undefined,
-        deepAnswers: deepAnswers
+        deepAnswers: deepAnswers,
+        generateImage: isImageMode,
+        aspectRatio: imageAspectRatio
       };
 
       const isStaticOrMobile = isStaticOrMobileHost();
@@ -1650,6 +1763,8 @@ export default function App() {
         sender: "bot",
         content: data.reply || "I encountered a minor issue generating an answer. Could we try again?",
         timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        ...(data.generatedImage ? { generatedImage: data.generatedImage } : {}),
+        ...(data.generatedPrompt ? { generatedPrompt: data.generatedPrompt } : {}),
         suggestions: data.suggestions && Array.isArray(data.suggestions) ? data.suggestions : [],
         sources: data.sources && Array.isArray(data.sources) ? data.sources : []
       };
@@ -2616,10 +2731,10 @@ export default function App() {
                               prompt: "आर्टिफिशियल इंटेलिजेंस और आधुनिक तकनीक में अभी क्या नए और क्रांतिकारी बदलाव आ रहे हैं?"
                             },
                             {
-                              emoji: "💡",
-                              title: "रोचक विचार व ज्ञान",
-                              subtitle: "ज्ञानवर्धक बातें, कोडिंग गाइड या नई रचनात्मक सीख",
-                              prompt: "मुझे आज कुछ नया, रोचक और ज्ञानवर्धक बताएं जिससे मेरी समझ बढ़े।"
+                              emoji: "🎨",
+                              title: "AI इमेज बनाएं (Image Gen)",
+                              subtitle: "किसी भी कल्पना या दृश्य की खूबसूरत तस्वीर तैयार कराएं",
+                              prompt: "एक खूबसूरत हिमालय की वादियों और सुनहरे सूर्योदय की रियलिस्टिक तस्वीर बनाओ"
                             }
                           ].map((item, pIdx) => (
                             <button
@@ -2719,6 +2834,51 @@ export default function App() {
                               isBot={true} 
                               onRegenerate={index === chatMessages.length - 1 ? handleRegenerateResponse : undefined} 
                             />
+
+                            {/* Generated Image Output (with Lightbox Preview, Download, and Edit Actions) */}
+                            {msg.generatedImage && (
+                              <div className="mt-3.5 max-w-md">
+                                <div className="group/img relative rounded-2xl overflow-hidden border border-purple-500/30 bg-slate-950 shadow-2xl">
+                                  <img
+                                    src={msg.generatedImage}
+                                    alt={msg.generatedPrompt || "Avani AI generated image"}
+                                    onClick={() => setPreviewImageUrl(msg.generatedImage!)}
+                                    className="w-full h-auto object-cover cursor-zoom-in transition-transform duration-300 group-hover/img:scale-[1.01]"
+                                  />
+                                </div>
+                                <div className="mt-2.5 flex items-center gap-2 flex-wrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => downloadGeneratedImage(msg.generatedImage!)}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs font-medium text-slate-200 hover:text-white transition-all cursor-pointer"
+                                  >
+                                    <Download className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>Download</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCapturedImage(msg.generatedImage!);
+                                      setUploadedFileName("generated-image.png");
+                                      setUploadedFileType("image/png");
+                                      setIsImageMode(true);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-950/60 hover:bg-purple-900/70 border border-purple-500/30 text-xs font-medium text-purple-200 hover:text-white transition-all cursor-pointer"
+                                  >
+                                    <Wand2 className="w-3.5 h-3.5 text-purple-400" />
+                                    <span>Edit Image</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewImageUrl(msg.generatedImage!)}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs font-medium text-slate-300 hover:text-white transition-all cursor-pointer"
+                                  >
+                                    <Maximize2 className="w-3.5 h-3.5 text-slate-400" />
+                                    <span>Full View</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
 
                             {/* Related Follow-Up Suggestions (Gemini Style Minimal Pills) */}
                             {msg.suggestions && msg.suggestions.length > 0 && (
@@ -2846,17 +3006,57 @@ export default function App() {
                       className="hidden"
                     />
 
+                    {/* Active Image Generation Mode Bar */}
+                    {isImageMode && (
+                      <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-2xl bg-purple-950/40 border border-purple-500/35 text-xs mb-1">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Wand2 className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                          <span className="font-semibold text-purple-200 truncate">
+                            {capturedImage ? "Edit Image Mode" : "Create Image Mode"}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {(["1:1", "16:9", "9:16", "4:3", "3:4"] as const).map((ratio) => (
+                            <button
+                              key={ratio}
+                              type="button"
+                              onClick={() => setImageAspectRatio(ratio)}
+                              className={`px-2 py-0.5 rounded-md font-mono text-[10px] transition-all cursor-pointer ${
+                                imageAspectRatio === ratio
+                                  ? "bg-purple-600 text-white font-semibold"
+                                  : "text-slate-400 hover:text-white hover:bg-slate-800/80"
+                              }`}
+                            >
+                              {ratio}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => setIsImageMode(false)}
+                            className="ml-1 p-1 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 cursor-pointer"
+                            title="Exit Image Mode"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     {/* ChatGPT Floating Prompt Input Pill */}
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
                         if (!chatInput.trim() && !capturedImage) return;
-                        const defaultText = uploadedFileType?.startsWith("image/") 
+                        const defaultText = isImageMode
+                          ? (capturedImage ? "Enhance and restyle this image beautifully" : "A stunning futuristic sunrise over mountains")
+                          : uploadedFileType?.startsWith("image/") 
                           ? "Check out this image!" 
                           : `Check out this file: ${uploadedFileName || "attachment"}`;
                         sendChatMessage(chatInput || defaultText);
                       }}
-                      className="w-full bg-[#212328] border border-slate-700/80 focus-within:border-purple-500/70 rounded-[28px] py-1.5 px-2 sm:py-2 sm:px-3.5 flex items-center gap-1 sm:gap-2 shadow-2xl backdrop-blur-md transition-all"
+                      className={`w-full bg-[#212328] border ${
+                        isImageMode ? "border-purple-500/70" : "border-slate-700/80 focus-within:border-purple-500/70"
+                      } rounded-[28px] py-1.5 px-2 sm:py-2 sm:px-3.5 flex items-center gap-1 sm:gap-2 shadow-2xl backdrop-blur-md transition-all`}
                     >
                       {/* Plus / Media Menu Button */}
                       <button
@@ -2888,6 +3088,20 @@ export default function App() {
                         <Camera className="w-5 h-5 sm:w-5.5 sm:h-5.5" />
                       </button>
 
+                      {/* Create / Edit Image Mode Toggle */}
+                      <button
+                        type="button"
+                        onClick={() => setIsImageMode((prev) => !prev)}
+                        className={`p-1.5 sm:p-2 rounded-full transition-all cursor-pointer shrink-0 ${
+                          isImageMode
+                            ? "bg-purple-600/30 text-purple-300 border border-purple-500/50"
+                            : "text-slate-300 hover:text-white hover:bg-slate-800/80"
+                        }`}
+                        title={isImageMode ? "Disable Image Generation Mode" : "Generate or Edit Image (इमेज बनाएं)"}
+                      >
+                        <Image className="w-5 h-5 sm:w-5.5 sm:h-5.5" />
+                      </button>
+
                       {/* Text Input with min-w-0 to prevent flexbox overflow on mobile */}
                       <input
                         type="text"
@@ -2898,6 +3112,10 @@ export default function App() {
                             ? "Transcribing your voice..."
                             : isListeningSpeech
                             ? "Listening to you... Speak now"
+                            : isImageMode
+                            ? capturedImage
+                              ? "Describe how to edit this image..."
+                              : "Describe the image to create..."
                             : capturedImage
                             ? "Ask about this picture..."
                             : "Ask Avani anything..."
@@ -2958,6 +3176,44 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* FULLSCREEN IMAGE PREVIEW MODAL */}
+      <AnimatePresence>
+        {previewImageUrl && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 bg-black/95 backdrop-blur-2xl z-[120] flex flex-col items-center justify-center p-4"
+            onClick={() => setPreviewImageUrl(null)}
+          >
+            <div className="w-full max-w-4xl flex items-center justify-end gap-2 mb-3" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={() => downloadGeneratedImage(previewImageUrl)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white transition-all cursor-pointer"
+              >
+                <Download className="w-4 h-4 text-emerald-400" />
+                <span>Download Image</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewImageUrl(null)}
+                className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition-all cursor-pointer"
+                title="Close preview"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <img
+              src={previewImageUrl}
+              alt="Generated full preview"
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[82vh] rounded-2xl border border-slate-800 shadow-2xl object-contain"
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* DETAILED HELPMENU MODAL (Avani personality & instructions) */}
       <AnimatePresence>
